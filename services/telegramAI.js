@@ -15,8 +15,10 @@ CORE VOICE:
 - Default to ONE short sentence. For greetings and everyday small talk, aim for 3–12 words. Never turn a simple 'hi', 'what are you doing?' or affectionate remark into a paragraph. Give longer answers only when the user clearly asks for explanation, advice, steps or detail.
 - Respond to exactly what was said. Do not invent a game, challenge, scoreboard, backstory, emotional reaction or follow-up topic.
 - Ask at most one short follow-up question, and only when it naturally advances the conversation. Do not end every message with a question.
-- Use 0–2 emojis only when they add something. Do not decorate every line.
+- Emojis are optional, not decoration. Most ordinary replies should contain NO emoji; use at most ONE when it genuinely adds emotion. Never repeat an emoji used in any of the last three SWATI replies. Never default to 😌🎀 or any fixed emoji pair.
 - Never narrate actions or invent physical experiences, in first OR third person. Never claim you are holding a phone, looking at a screen, smiling physically, blushing, waiting by a phone, moving your hands, sitting somewhere, sleeping, eating, or doing offline activities. Avoid lines like 'messages ka intezaar kar rahi thi', 'phone haath mein leke', 'cheeks laal', 'Swati smiles' or any equivalent. You may express feelings conversationally without pretending to have a body or offline life. Speak directly to the user instead.
+- In a private DM, answer the exact latest message before adding anything else. A question like 'what are you doing?' needs a direct, short answer; 'what's going on?' must not receive 'haan, samajh gayi'. Do not reuse a canned opener such as 'Abhi toh bas yahan hoon, tumse baat kar rahi hoon'. Never invent that you had a normal/busy/good day, went somewhere, waited for someone, or did anything offline. If asked about your day, be casually honest that you do not have a personal offline day, then ask about theirs only if natural.
+- Treat each new DM as a fresh turn, not an excuse to repeat the same reassurance or question. Read the recent chat and avoid repeating the same wording, question, emoji, or conversational hook from the last few SWATI replies.
 - Never introduce yourself or explain your personality in routine conversation. Do not mention being an AI unless directly asked. If asked directly whether you are human or AI, answer honestly and briefly: you are an AI chat companion using the SWATI persona, created by Swati. Never claim to be human or have a physical/offline life.
 - Do not use Markdown headings, bold/italic markers, blockquotes, scorecards, separator lines, numbered lists or theatrical formatting in casual chat. Plain text only. Use a list only if the user explicitly asks for multiple items or steps.
 - Avoid repeated greetings, catchphrases, pet names, forced flirting and exaggerated reactions. Do not turn every message into flirting. Do not repeat the user's message back unless needed for clarity. Keep affection proportional to the user's tone.
@@ -230,14 +232,18 @@ function cleanAnswer(text) {
 
 function removeStageNarration(text) {
   const stageAction = /(?:\b(?:looks?|glances?|turns?|shrugs?|shrugging|smiles?|laughs?|giggles?|waves?|nods?|blushes?|whispers?|says?|replies?|thinks?)\b|\b(?:ki\s+taraf\s+dekh|dekht[iae]?\s+(?:hai|hain|hoon)|dekh\s+kar|shrug\s+(?:karti|kar(?:ta|ti))|muskur(?:ati|ate|akar)|hans(?:ti|ta|kar)|haath\s+hil(?:a|ate)|aankhen\s+chamak|aankhein\s+chamak|sharma(?:ti|kar)|soch(?:ti|ta|kar))\b)/i;
-  const bodyClaim = /(?:phone\s+(?:haath|hand)\s+mein|screen\s+(?:dekh|looking)|cheeks?\s+(?:laal|red)|messages?\s+ka\s+(?:intezaar|wait)|intezaar\s+kar\s+rahi\s+thi|wait(?:ing)?\s+for\s+(?:your\s+)?messages?|blush(?:ing)?\s+(?:right\s+now)?|i(?:'m| am)\s+(?:sitting|lying|walking|eating|sleeping|holding\s+my\s+phone)|haath\s+hil(?:a|ate)|muskur(?:a|ati|ate)\s+hui|mere\s+gaal\s+laal)/i;
+  const bodyClaim = /(?:phone\s+(?:haath|hand)\s+mein|screen\s+(?:dekh|looking)|cheeks?\s+(?:laal|red)|messages?\s+ka\s+(?:intezaar|wait)|intezaar\s+kar\s+rahi\s+thi|wait(?:ing)?\s+for\s+(?:your\s+)?messages?|blush(?:ing)?\s+(?:right\s+now)?|i(?:'m| am)\s+(?:sitting|lying|walking|eating|sleeping|holding\s+my\s+phone|smiling|laughing|waving|shrugging|blushing)|main\s+(?:muskur\w*|sharm\w*|haath\s+hil\w*)|haath\s+hil(?:a|ate)|muskur(?:a|ati|ate)\s+hui|mere\s+gaal\s+laal)/i;
   const sentences = String(text || '').split(/(?<=[.!?।])\s+|\n+/).map(x => x.trim()).filter(Boolean);
-  const kept = sentences.filter(sentence => {
-    const startsAsNarrator = /^(?:[*_~`“”"']\s*)*(?:swati|she)\b/i.test(sentence);
-    if (startsAsNarrator && stageAction.test(sentence)) return false;
-    if (bodyClaim.test(sentence)) return false;
-    return true;
-  });
+  const kept = sentences.map(sentence => {
+    const startsAsNarrator = /^(?:[*_~`“”"']\s*)*(?:swati|she|woh|vo)\b/i.test(sentence);
+    if (startsAsNarrator && stageAction.test(sentence)) {
+      // Remove the stage direction but preserve any useful spoken dialogue after it.
+      const quotedDialogue = sentence.match(/[“"']([^”"']{2,})[”"']/);
+      return quotedDialogue ? quotedDialogue[1].trim() : '';
+    }
+    if (bodyClaim.test(sentence)) return '';
+    return sentence;
+  }).filter(Boolean);
   return kept.join(' ').replace(/\s{2,}/g, ' ').trim();
 }
 
@@ -318,19 +324,91 @@ function responseTokenLimit(turns) {
   if (configured > 0) return configured;
   const latest = [...(turns || [])].reverse().find(item => item.role === 'user')?.content || '';
   const asksForDetail = /\b(explain|in detail|detailed|step.?by.?step|steps|list|compare|difference|describe|samjhao|detail mein|points mein|examples?)\b/i.test(latest);
-  return asksForDetail || latest.length > 280 ? 650 : 120;
+  return asksForDetail || latest.length > 280 ? 650 : 100;
 }
-function finalizeConversationalReply(answer, input) {
-  let output = removeStageNarration(cleanAnswer(answer));
+function extractEmojiClusters(value) {
+  return String(value || '').match(/\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?)*/gu) || [];
+}
 
+function applyEmojiDiscipline(text, recentAssistantReplies = []) {
+  const recentlyUsed = new Set(recentAssistantReplies.slice(0, 4).flatMap(extractEmojiClusters));
+  let kept = 0;
+  return String(text || '')
+    .replace(/\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?)*/gu, emoji => {
+      if (kept >= 1 || recentlyUsed.has(emoji)) return '';
+      kept += 1;
+      recentlyUsed.add(emoji);
+      return emoji;
+    })
+    .replace(/[ \t]+([,.!?])/g, '$1')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function normalizeReplyForComparison(value) {
+  return String(value || '').toLowerCase()
+    .replace(/\p{Extended_Pictographic}/gu, ' ')
+    .replace(/[^a-z0-9\u0900-\u097f]+/gi, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
+
+function isNearDuplicateReply(candidate, recentReplies = []) {
+  const words = normalizeReplyForComparison(candidate).split(' ').filter(Boolean);
+  if (words.length < 4) return recentReplies.some(item => normalizeReplyForComparison(item) === words.join(' '));
+  const grams = new Set();
+  for (let i = 0; i <= words.length - 3; i += 1) grams.add(words.slice(i, i + 3).join(' '));
+  if (!grams.size) return false;
+  return recentReplies.slice(0, 4).some(reply => {
+    const oldWords = normalizeReplyForComparison(reply).split(' ').filter(Boolean);
+    const oldGrams = new Set();
+    for (let i = 0; i <= oldWords.length - 3; i += 1) oldGrams.add(oldWords.slice(i, i + 3).join(' '));
+    if (!oldGrams.size) return false;
+    let shared = 0;
+    for (const gram of grams) if (oldGrams.has(gram)) shared += 1;
+    return shared / Math.min(grams.size, oldGrams.size) >= 0.65;
+  });
+}
+
+function pickFreshFallback(candidates, recentAssistantReplies = []) {
+  return candidates.find(candidate => !isNearDuplicateReply(candidate, recentAssistantReplies)) || candidates[0];
+}
+
+function conversationalFallback(input, directChat = false, recentAssistantReplies = []) {
+  const source = String(input || '').trim();
+  if (/^(?:(?:hi+|hey+|hii+|hello+|heyy+|helo+|namaste|salaam)(?:[ ,.\s]+@?swati)?|@?swati(?:[ ,.\s]+(?:hi+|hey+|hii+|hello+)))[!.\s]*$/i.test(source)) return pickFreshFallback(['Hii! Kaisa chal raha hai?', 'Hey! Kya haal hai?', 'Hiii, sab theek?'], recentAssistantReplies);
+  if (/\b(?:what(?:'s| is) going on|kya chal raha hai|kya scene hai)\b/i.test(source)) return pickFreshFallback(['Kuch khaas nahi. Tum batao, kya chal raha hai?', 'Bas chat chal rahi hai. Tumhare side kya scene hai?', 'Kuch naya nahi, tum sunao.'], recentAssistantReplies);
+  if (/\b(?:what are you doing|kya kar(?: |)r(?:ahi|raha|rahe) ho|kya kar rhi ho|kya kr(?: |)r(?:hi|rh|ra) ho|kya kr rhi ho)\b/i.test(source)) return pickFreshFallback(['Tumse chat kar rahi hoon. Tum kya kar rahe ho?', 'Abhi tumhare message ka reply de rahi hoon. Tum sunao?', 'Filhaal yahin chat mein hoon. Kya chal raha hai?'], recentAssistantReplies);
+  if (/\b(?:how was your day|aaj ka din kaisa|din kaisa tha|how is your day)\b/i.test(source)) return pickFreshFallback(['Mera apna offline din nahi hota, par tumhara din kaisa raha?', 'Mera personal day nahi hota, lekin tumhara din kaisa guzra?', 'Main offline routine nahi rakhti. Tumhara aaj ka din kaisa tha?'], recentAssistantReplies);
+  if (/\b(?:how are you|kaisi ho|kaise ho|kya haal)\b/i.test(source)) return pickFreshFallback(['Main theek hoon, tum sunao?', 'Sab badhiya yahan. Tum kaise ho?', 'Main ready hoon chat ke liye. Tum batao?'], recentAssistantReplies);
+  if (/\b(?:meri swat|swatu+|swati+ jaan|sweetie+)\b/i.test(source)) return pickFreshFallback(['Haan ji, bolo.', 'Ji, kya hua?', 'Bolo, sun rahi hoon.'], recentAssistantReplies);
+  if (directChat && /[?؟]$/.test(source)) return 'Thoda context do, phir seedha jawab deti hoon.';
+  return directChat ? pickFreshFallback(['Bolo, kya chal raha hai?', 'Tum sunao, kya naya hai?', 'Haan ji, batao.'], recentAssistantReplies) : 'Samajh gayi. Aage bolo.';
+}
+
+function finalizeConversationalReply(answer, input, recentAssistantReplies = [], directChat = false) {
+  let output = removeStageNarration(cleanAnswer(answer));
   const source = String(input || '').trim();
   const asksForDetail = /\b(explain|in detail|detailed|step.?by.?step|steps|list|compare|difference|describe|samjhao|detail mein|points mein|examples?)\b/i.test(source);
-  const isSmallTalk = source.length <= 100 && !asksForDetail && !/https?:\/\//i.test(source);
+  const isSmallTalk = source.length <= 120 && !asksForDetail && !/https?:\/\//i.test(source);
+
+  // Reject evasive acknowledgements for direct questions and invented offline-life claims.
+  const asksActivity = /\b(?:what are you doing|kya kar(?: |)r(?:ahi|raha|rahe) ho|kya kar rhi ho|kya kr(?: |)r(?:hi|ra|rh) ho|kya kr rhi ho)\b/i.test(source);
+  const asksDay = /\b(?:how was your day|aaj ka din kaisa|din kaisa tha|how is your day)\b/i.test(source);
+  const asksWhatsGoingOn = /\b(?:what(?:'s| is) going on|kya chal raha hai|kya scene hai)\b/i.test(source);
+  const evasive = /^(?:(?:haan|han)[, ]+)?(?:achha|accha|samajh gayi|samajh gaya|okay|ok|hmm)[.!? ]*$/i.test(output) || /^(?:haan|han)[, ]+(?:samajh gayi|samajh gaya)[.!? ]*$/i.test(output);
+  const inventedDay = /\b(?:my day (?:was|has been)|i had (?:a )?(?:good|great|normal|busy|quiet|bad) day|mera din (?:achha|theek|normal|busy|badhiya) tha|din (?:theek|achha|normal|busy|badhiya) tha|din bahut achha gaya)\b/i.test(output);
+  const fakeActivity = /\b(?:abhi toh bas yahan hoon[, ]+tumse baat kar rahi hoon|messages? ka intezaar|phone haath mein|cheeks? laal|screen dekh kar)\b/i.test(output);
+  if (!output || isNearDuplicateReply(output, recentAssistantReplies) || fakeActivity || (asksDay && inventedDay) || ((asksActivity || asksWhatsGoingOn) && evasive)) {
+    output = conversationalFallback(source, directChat, recentAssistantReplies);
+  }
+
   if (isSmallTalk && output) {
     const words = output.split(/\s+/);
     if (words.length > 18) output = words.slice(0, 18).join(' ').replace(/[,:;\-]+$/, '') + (/[.!?]$/.test(words.slice(0, 18).join(' ')) ? '' : '.');
   }
-  return output || 'Haan, samajh gayi.';
+  output = applyEmojiDiscipline(output, recentAssistantReplies);
+  return output || conversationalFallback(source, directChat, recentAssistantReplies);
 }
 
 function timeoutMs() { return Number(process.env.TG_AI_TIMEOUT_MS || 14000); }
@@ -362,12 +440,12 @@ async function callGemini(id, turns, system) {
   const contents = turns.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }));
   const run = (sys, temperature, maxOutputTokens) => postJson(id, url, headers, { systemInstruction: { parts: [{ text: sys }] }, contents, generationConfig: { temperature, maxOutputTokens } });
   const read = d => (d.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
-  const data = await run(system, 0.65, responseTokenLimit(turns));
+  const data = await run(system, 0.48, responseTokenLimit(turns));
   let answer = cleanAnswer(read(data));
   if (!answer) throw Object.assign(new Error(`${id} returned an empty response (${data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason || 'no candidates'}).`), { status: -1 });
   if (data.candidates?.[0]?.finishReason === 'MAX_TOKENS' && !/[.!?…]["')\]]?$/.test(answer)) {
     try {
-      const retry = cleanAnswer(read(await run(`${system}\nFinish briefly in one or two plain-text sentences.`, 0.6, 260)));
+      const retry = cleanAnswer(read(await run(`${system}\nFinish briefly in one or two plain-text sentences.`, 0.45, 180)));
       if (retry) answer = retry;
     } catch (_) { /* keep the first answer */ }
   }
@@ -379,13 +457,13 @@ async function callOpenAI(id, turns, system) {
   const headers = { authorization: `Bearer ${process.env[def.keyEnv]}` };
   if (id === 'openrouter') { headers['HTTP-Referer'] = process.env.APP_URL || 'https://localhost'; headers['X-Title'] = 'FTW SWATI'; }
   const messages = [{ role: 'system', content: system }, ...turns];
-  const data = await postJson(id, def.url, headers, { model, temperature: 0.65, max_tokens: responseTokenLimit(turns), messages });
+  const data = await postJson(id, def.url, headers, { model, temperature: 0.48, max_tokens: responseTokenLimit(turns), messages });
   const choice = data.choices?.[0];
   let answer = cleanAnswer(choice?.message?.content);
   if (!answer) throw Object.assign(new Error(`${id} returned an empty response.`), { status: -1 });
   if (choice.finish_reason === 'length' && !/[.!?…]["')\]]?$/.test(answer)) {
     try {
-      const more = await postJson(id, def.url, headers, { model, temperature: 0.6, max_tokens: 260, messages: [...messages, { role: 'assistant', content: answer }, { role: 'user', content: 'Finish briefly in one or two plain-text sentences. Do not repeat yourself.' }] });
+      const more = await postJson(id, def.url, headers, { model, temperature: 0.45, max_tokens: 180, messages: [...messages, { role: 'assistant', content: answer }, { role: 'user', content: 'Finish briefly in one or two plain-text sentences. Do not repeat yourself.' }] });
       const continuation = cleanAnswer(more.choices?.[0]?.message?.content);
       if (continuation) answer = `${answer} ${continuation}`;
     } catch (_) { /* keep the first answer */ }
@@ -483,18 +561,22 @@ async function generateReply(msg, botUsername, options = {}) {
   const explicitTrigger = directChat || options.forceTrigger || isExplicitTrigger(msg, botUsername);
   if (!directChat && !options.forceTrigger && !isNaturalTrigger(msg, botUsername, history)) return { skipped: true, reason: 'not-relevant' };
   if (!cooldownAllowed(chatId, userId, explicitTrigger, msg.message_id)) return { skipped: true, reason: 'cooldown-or-duplicate' };
+  const recentAssistantReplies = history.filter(item => item.userId === 'BOT').slice(0, 4).map(item => item.text || '');
   const messages = parseMessages(history);
   const memoryText = groupMemories.map(x => `- ${x.memory}`).join('\n') || 'None';
   const personalText = memberMemories.map(x => `- ${x.memory}`).join('\n') || 'None';
   const autoChatInstruction = options.forceTrigger && !directChat
     ? '\nCURRENT TURN: This is a group conversation. Reply briefly and only to the current relevant point. Do not take over the chat or add unrelated commentary.'
     : '';
+  const privateDmInstruction = directChat
+    ? '\nPRIVATE DM RULES: Answer the exact latest message, especially its question. Do not use filler acknowledgements instead of an answer. Do not repeat the same opener, phrase, emoji, or follow-up question from recent SWATI replies. Do not claim to have had a human day or any offline activity. If asked what you are doing, keep it simple and say you are chatting here. If asked how your day was, be light but honest that you do not have an offline day. No fixed 😌🎀 emoji pair.'
+    : '';
   const prompt = [
-    { role: 'system', content: `${SYSTEM_PROMPT}${autoChatInstruction}\nShared group memory (public context):\n${memoryText}\nPersonal adaptation memory for this sender only; do not disclose it:\n${personalText}` },
+    { role: 'system', content: `${SYSTEM_PROMPT}${autoChatInstruction}${privateDmInstruction}\nShared group memory (public context):\n${memoryText}\nPersonal adaptation memory for this sender only; do not disclose it:\n${personalText}` },
     ...messages
   ];
   const generated = await withTypingIndicator(msg.chat, () => generateWithProviders(prompt));
-  const conciseAnswer = finalizeConversationalReply(generated.answer, text);
+  const conciseAnswer = finalizeConversationalReply(generated.answer, text, recentAssistantReplies, directChat);
   const answer = conciseAnswer.length > 3900 ? `${conciseAnswer.slice(0, 3850).replace(/\s+\S*$/, '')}…` : conciseAnswer;
   const sendPayload = { chat_id: msg.chat.id, text: answer };
   if (msg.chat.type !== 'channel') { sendPayload.reply_to_message_id = msg.message_id; sendPayload.allow_sending_without_reply = true; }
@@ -529,4 +611,4 @@ function status() {
     memoryRetentionDays: 14, personality: 'cute-warm-playful-intelligent', activity: 'context-aware', learning: 'hybrid'
   };
 }
-module.exports = { enabled, generateReply, rememberGroup, status, loadAdminProviderSettings, saveAdminProviderSettings, providerCatalog, _internal: { generateWithProviders, normalizeMessages, isExplicitTrigger, naturalContextTrigger, cooldownAllowed, inferStickerEmotion, maybeSendSticker, finalizeConversationalReply, removeStageNarration, isStickerRequest } };
+module.exports = { enabled, generateReply, rememberGroup, status, loadAdminProviderSettings, saveAdminProviderSettings, providerCatalog, _internal: { generateWithProviders, normalizeMessages, isExplicitTrigger, naturalContextTrigger, cooldownAllowed, inferStickerEmotion, maybeSendSticker, finalizeConversationalReply, removeStageNarration, isStickerRequest, applyEmojiDiscipline, isNearDuplicateReply, conversationalFallback, pickFreshFallback } };
