@@ -307,12 +307,13 @@ async function moderate(update) {
   if (!reason) {
     const senderIsBot = Boolean(msg.from?.is_bot);
     const hushActive = isModeratedChat && isChatHushed(msg.chat.id);
-    const autoReply = isModeratedChat && !hushActive;
     const explicitReply = isModeratedChat && mentioned;
-    if (telegramAI.enabled() && !senderIsBot && (isPrivateChat || autoReply || explicitReply) && (msg.from || chatType === "channel")) {
-      // Auto-chat bypasses conversational cooldowns; update-level deduplication remains.
+    const eligibleGroupMessage = isModeratedChat && !hushActive;
+    if (telegramAI.enabled() && !senderIsBot && (isPrivateChat || eligibleGroupMessage) && (msg.from || chatType === "channel")) {
+      // In groups, the AI decides from mentions and recent conversational context.
+      // Ordinary member-to-member chatter is not force-replied to.
       Promise.resolve()
-        .then(() => telegramAI.generateReply(msg, botInfo?.username, { forceTrigger: autoReply || explicitReply }))
+        .then(() => telegramAI.generateReply(msg, botInfo?.username, { forceTrigger: explicitReply }))
         .catch(error => {
           lastError = `AI: ${error.message}`;
           console.error("[Telegram AI] Background reply failed:", error.stack || error.message);
