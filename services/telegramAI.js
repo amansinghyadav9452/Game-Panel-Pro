@@ -212,7 +212,7 @@ function normalizeMessages(messages) {
   return { system, turns: out };
 }
 function cleanAnswer(text) {
-  let answer = String(text || '')
+  return String(text || '')
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
     .replace(/```[\s\S]*?```/g, block => block.replace(/```[\w-]*\n?|```/g, ''))
@@ -223,16 +223,27 @@ function cleanAnswer(text) {
     .replace(/(^|\s)_([^_\n]+)_($|\s)/g, '$1$2$3')
     .replace(/^\s*[-_]{3,}\s*$/gm, '')
     .replace(/\n{3,}/g, '\n\n')
+    .replace(/^['“”"`]+|['“”"`]+$/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
     .trim();
+}
 
-  // Models sometimes ignore the no-narration rule. Strip standalone stage directions
-  // before they reach Telegram, including common Hindi/Hinglish variants.
-  const narration = /\b(?:swati|she)\b.{0,120}\b(?:smil(?:e|es|ing)|waving|waves|nod(?:s|ding)?|blush(?:es|ing)?|think(?:s|ing)?| मुस्कुराती|मुस्कुराकर|हाथ हिलाते|आँखें चमक|aankhen chamak|muskur(?:ati|ate|akar)|haath hil(?:a|ate)|sharma(?:ti|kar)|soch(?:ti|kar))\b/i;
-  answer = answer.split(/\n+/).filter(line => !narration.test(line.trim())).join('\n').trim();
+function removeStageNarration(text) {
+  const stageAction = /(?:\b(?:looks?|glances?|turns?|shrugs?|shrugging|smiles?|laughs?|giggles?|waves?|nods?|blushes?|whispers?|says?|replies?|thinks?)\b|\b(?:ki\s+taraf\s+dekh|dekht[iae]?\s+(?:hai|hain|hoon)|dekh\s+kar|shrug\s+(?:karti|kar(?:ta|ti))|muskur(?:ati|ate|akar)|hans(?:ti|ta|kar)|haath\s+hil(?:a|ate)|aankhen\s+chamak|aankhein\s+chamak|sharma(?:ti|kar)|soch(?:ti|ta|kar))\b)/i;
+  const bodyClaim = /(?:phone\s+(?:haath|hand)\s+mein|screen\s+(?:dekh|looking)|cheeks?\s+(?:laal|red)|messages?\s+ka\s+(?:intezaar|wait)|intezaar\s+kar\s+rahi\s+thi|wait(?:ing)?\s+for\s+(?:your\s+)?messages?|blush(?:ing)?\s+(?:right\s+now)?|i(?:'m| am)\s+(?:sitting|lying|walking|eating|sleeping|holding\s+my\s+phone)|haath\s+hil(?:a|ate)|muskur(?:a|ati|ate)\s+hui|mere\s+gaal\s+laal)/i;
+  const sentences = String(text || '').split(/(?<=[.!?।])\s+|\n+/).map(x => x.trim()).filter(Boolean);
+  const kept = sentences.filter(sentence => {
+    const startsAsNarrator = /^(?:[*_~`“”"']\s*)*(?:swati|she)\b/i.test(sentence);
+    if (startsAsNarrator && stageAction.test(sentence)) return false;
+    if (bodyClaim.test(sentence)) return false;
+    return true;
+  });
+  return kept.join(' ').replace(/\s{2,}/g, ' ').trim();
+}
 
-  // Remove stray quote wrappers and whitespace left by filtered narration.
-  answer = answer.replace(/^['“”"`]+|['“”"`]+$/g, '').replace(/[ \t]{2,}/g, ' ').trim();
-  return answer;
+function isStickerRequest(text) {
+  const value = String(text || '').toLowerCase();
+  return /\b(stickers?|stikr|stikar)\b/i.test(value) && /\b(?:bhej\w*|send|share|dikha\w*|show|chahiye|de(?:\s+do)?|do|please|pls|give me)\b/i.test(value);
 }
 
 function inferStickerEmotion(input, answer) {
@@ -254,29 +265,47 @@ function inferStickerEmotion(input, answer) {
   return 'neutral';
 }
 
-async function maybeSendSticker(msg, input, answer) {
+async function maybeSendSticker(msg, input, answer, options = {}) {
   const chatId = String(msg.chat.id);
+  const force = Boolean(options.force);
   const emotion = inferStickerEmotion(input, answer);
-  // No random/neutral stickers: send only when a clear emotional cue exists.
-  if (emotion === 'neutral') return null;
+  // A neutral reply does not get a random sticker unless the user explicitly asks.
+  if (emotion === 'neutral' && !force) return null;
 
   const now = Date.now();
   const previous = stickerCooldown.get(chatId) || { at: 0, emotion: '' };
-  const cooldownMs = Number(process.env.TG_AI_STICKER_COOLDOWN_MS || 45000);
-  if (now - previous.at < cooldownMs) return null;
+  const cooldownMs = force
+    ? Number(process.env.TG_AI_STICKER_REQUEST_COOLDOWN_MS || 8000)
+    : Number(process.env.TG_AI_STICKER_COOLDOWN_MS || 45000);
+  if (now - previous.at < cooldownMs) return force ? { cooldown: true } : null;
 
-  let candidates = await TelegramSticker.find({ chatId, emotion }).lean();
-  // The setup command historically exposed 'sad'; treat it as the comfort pack.
-  if (!candidates.length && emotion === 'comfort') candidates = await TelegramSticker.find({ chatId, emotion: 'sad' }).lean();
-  if (!candidates.length) return null;
-  const selected = candidates[Math.floor(Math.random() * candidates.length)];
+  let candidates = [];
+  if (emotion !== 'neutral') {
+    candidates = await TelegramSticker.find({ chatId, emotion }).lean();
+    if (!candidates.length && emotion === 'comfort') candidates = await TelegramSticker.find({ chatId, emotion: 'sad' }).lean();
+    // Sticker file_ids belong to this bot, not to an individual chat. Reuse the
+    // shared pool so stickers trained in a group are also available in private DMs.
+    if (!candidates.length) {
+      candidates = await TelegramSticker.find({ emotion }).lean();
+      if (!candidates.length && emotion === 'comfort') candidates = await TelegramSticker.find({ emotion: 'sad' }).lean();
+    }
+  }
+  // Explicit requests may use any sticker already saved by this bot, regardless of chat/category.
+  if (!candidates.length && force) {
+    candidates = await TelegramSticker.find({ chatId }).lean();
+    if (!candidates.length) candidates = await TelegramSticker.find({}).lean();
+  }
+  const unique = [...new Map(candidates.filter(item => item?.fileId).map(item => [item.fileId, item])).values()];
+  if (!unique.length) return null;
+
+  const selected = unique[Math.floor(Math.random() * unique.length)];
   try {
     const sent = await telegram('sendSticker', {
       chat_id: msg.chat.id,
       sticker: selected.fileId,
       ...(msg.chat.type !== 'channel' ? { reply_to_message_id: msg.message_id, allow_sending_without_reply: true } : {})
     });
-    stickerCooldown.set(chatId, { at: Date.now(), emotion });
+    stickerCooldown.set(chatId, { at: Date.now(), emotion: selected.emotion || emotion });
     return sent;
   } catch (error) {
     console.error('[Telegram AI] Sticker send failed:', error.message);
@@ -292,10 +321,7 @@ function responseTokenLimit(turns) {
   return asksForDetail || latest.length > 280 ? 650 : 120;
 }
 function finalizeConversationalReply(answer, input) {
-  let output = cleanAnswer(answer);
-  // Remove sentences that claim physical/offline actions or embodied reactions.
-  const physicalClaims = /(?:phone\s+(?:haath|hand)\s+mein|screen\s+(?:dekh|looking)|cheeks?\s+(?:laal|red)|messages?\s+ka\s+intezaar|intezaar\s+kar\s+rahi\s+thi|blush(?:ing)?\s+(?:right\s+now)?|i(?:'m| am)\s+(?:sitting|lying|walking|eating|sleeping|holding\s+my\s+phone)|haath\s+hil(?:a|ate)|muskur(?:a|ati|ate)\s+hui)/i;
-  output = output.split(/(?<=[.!?।])\s+|\n+/).filter(sentence => !physicalClaims.test(sentence)).join(' ').trim();
+  let output = removeStageNarration(cleanAnswer(answer));
 
   const source = String(input || '').trim();
   const asksForDetail = /\b(explain|in detail|detailed|step.?by.?step|steps|list|compare|difference|describe|samjhao|detail mein|points mein|examples?)\b/i.test(source);
@@ -304,7 +330,7 @@ function finalizeConversationalReply(answer, input) {
     const words = output.split(/\s+/);
     if (words.length > 18) output = words.slice(0, 18).join(' ').replace(/[,:;\-]+$/, '') + (/[.!?]$/.test(words.slice(0, 18).join(' ')) ? '' : '.');
   }
-  return output || 'Hiee! Kya haal hai?';
+  return output || 'Haan, samajh gayi.';
 }
 
 function timeoutMs() { return Number(process.env.TG_AI_TIMEOUT_MS || 14000); }
@@ -430,6 +456,23 @@ async function generateReply(msg, botUsername, options = {}) {
   if (!text || text.length > 3000) return { skipped: true };
 
   await TelegramAIMessage.create({ chatId, chatTitle: msg.chat.title || '', messageId: msg.message_id, userId, username: msg.from?.username || msg.sender_chat?.username || '', displayName: [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || msg.sender_chat?.title || 'Channel admin', text: text.slice(0, 1500) });
+
+  // Explicit sticker requests are an action, not a question for the language model.
+  // This prevents the model from incorrectly claiming that SWATI cannot send stickers.
+  if (isStickerRequest(text)) {
+    const sticker = await maybeSendSticker(msg, text, '', { force: true });
+    if (sticker && !sticker.cooldown) {
+      await TelegramAIMessage.create({ chatId, chatTitle: msg.chat.title || '', messageId: sticker.message_id, userId: 'BOT', username: botUsername || 'FTW_SWATI', displayName: 'FTW SWATI', text: '[Sent a sticker]' });
+      return { replied: true, stickerSent: true, messageId: sticker.message_id, requestedSticker: true };
+    }
+    const note = sticker?.cooldown
+      ? 'Ek sticker abhi bheja tha 😄 Thoda sa ruk jao.'
+      : 'Mere saved stickers mein abhi bhejne ke liye koi sticker nahi mila.';
+    const sentNote = await telegram('sendMessage', { chat_id: msg.chat.id, text: note, ...(msg.chat.type !== 'channel' ? { reply_to_message_id: msg.message_id, allow_sending_without_reply: true } : {}) });
+    await TelegramAIMessage.create({ chatId, chatTitle: msg.chat.title || '', messageId: sentNote.message_id, userId: 'BOT', username: botUsername || 'FTW_SWATI', displayName: 'FTW SWATI', text: note });
+    return { replied: true, stickerSent: false, messageId: sentNote.message_id, requestedSticker: true, reason: 'sticker-library-empty' };
+  }
+
   const [history, groupMemories, memberMemories] = await Promise.all([
     TelegramAIMessage.find({ chatId }).sort({ createdAt: -1 }).limit(MAX_RECENT).lean(),
     TelegramAIMemory.find({ chatId, scope: 'group', approved: true }).sort({ updatedAt: -1 }).limit(8).lean(),
@@ -486,4 +529,4 @@ function status() {
     memoryRetentionDays: 14, personality: 'cute-warm-playful-intelligent', activity: 'context-aware', learning: 'hybrid'
   };
 }
-module.exports = { enabled, generateReply, rememberGroup, status, loadAdminProviderSettings, saveAdminProviderSettings, providerCatalog, _internal: { generateWithProviders, normalizeMessages, isExplicitTrigger, naturalContextTrigger, cooldownAllowed, inferStickerEmotion, maybeSendSticker, finalizeConversationalReply } };
+module.exports = { enabled, generateReply, rememberGroup, status, loadAdminProviderSettings, saveAdminProviderSettings, providerCatalog, _internal: { generateWithProviders, normalizeMessages, isExplicitTrigger, naturalContextTrigger, cooldownAllowed, inferStickerEmotion, maybeSendSticker, finalizeConversationalReply, removeStageNarration, isStickerRequest } };

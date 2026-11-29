@@ -280,7 +280,7 @@ async function handleCommand(msg) {
       { $set: { emoji: targetSticker.emoji || '', addedBy: String(msg.from?.id || '') } },
       { upsert: true }
     );
-    await telegram('sendMessage', { chat_id: chatId, text: `Saved! Ab SWATI ${emotion} moments mein ye sticker use kar sakti hai. 💗`, reply_to_message_id: msg.message_id });
+    await telegram('sendMessage', { chat_id: chatId, text: `Saved! Ab ye sticker SWATI ki shared library mein hai, DM aur groups dono mein use ho sakta hai. 💗`, reply_to_message_id: msg.message_id });
     return true;
   }
   if (!['warn','mute','unmute','ban','unban'].includes(command)) return false;
