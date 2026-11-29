@@ -17,6 +17,7 @@ const hushUntil = new Map(); // chatId -> timestamp; expires automatically
 const greetingTimers = new Map(); // chatId -> morning/night timers
 const greetedDay = new Map();
 const adminCache = new Map();
+const permissionWarningAt = new Map();
 const PROFANITY_RE = /\b(fuck(?:er|ing)?|shit(?:ty)?|bitch(?:es)?|asshole|bastard|motherfucker|madarchod|bhenchod|behenchod|chutiya|gaand|gandu|bsdk|bhosdike|harami|randi|lodu|lawde|lund|mc|bc)\b/i;
 
 const GROUP_WARNING = "⚠️ Promotion and links are not allowed to share in this group.";
@@ -112,10 +113,15 @@ async function detect(update) {
   const msg = messageOf(update);
   if (!msg) return null;
   const text = [msg.text, msg.caption].filter(Boolean).join('\n');
+  const senderIsBot = Boolean(msg.from?.is_bot);
+  // Human group admins are trusted and exempt from routine content moderation.
+  // Other bots are NOT trusted merely because they have admin status: if Telegram
+  // delivers their update, their links/promotions must pass through the same checks.
+  const senderAdmin = !senderIsBot && await isAdminMessage(msg);
+  if (senderAdmin) return null;
   if (PROFANITY_RE.test(text)) return 'Abusive language detected';
   const entities = [...(msg.entities || []), ...(msg.caption_entities || [])];
-  if (hasOwnBotMention(msg, botInfo?.username)) return null;
-  const senderAdmin = await isAdminMessage(msg);
+  // A bot mention must never exempt a message from moderation. Spam links remain moderated even when a sender tags SWATI.
   const adminUsernames = await getChatAdmins(msg.chat.id);
   const ownNames = ['swati', ...(botInfo?.username ? [String(botInfo.username).replace(/^@/, '')] : [])];
   const withoutBotMention = ownNames.reduce((value, name) => value.replace(new RegExp('(?:^|[^A-Za-z0-9_])@' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9_])', 'ig'), ' '), text);
@@ -366,7 +372,26 @@ async function moderate(update) {
     }
   } catch (error) {
     lastError = error.message;
-    console.error("[Telegram moderation] Moderation action failed:", error.message);
+    console.error(`[Telegram moderation] Failed to delete chat=${msg.chat.id} message=${msg.message_id} reason="${reason}":`, error.message);
+    // Diagnose missing Telegram permissions instead of silently leaving promotional posts in the chat.
+    try {
+      const botMember = botInfo?.id
+        ? await telegram('getChatMember', { chat_id: msg.chat.id, user_id: botInfo.id })
+        : null;
+      const canDelete = botMember?.status === 'creator'
+        || (botMember?.status === 'administrator' && botMember?.can_delete_messages === true);
+      const permissionKey = String(msg.chat.id);
+      if (!canDelete && (permissionWarningAt.get(permissionKey) || 0) < Date.now() - 30 * 60 * 1000) {
+        permissionWarningAt.set(permissionKey, Date.now());
+        const status = botMember?.status || 'unknown';
+        const warningText = `⚠️ SWATI ne ${reason.toLowerCase()} detect kiya, lekin message delete nahi kar paayi. Bot status: ${status}. Use group/channel admin banao aur “Delete messages” permission enable karo.`;
+        await telegram('sendMessage', { chat_id: msg.chat.id, text: warningText });
+      } else if (canDelete) {
+        console.warn(`[Telegram moderation] Bot has delete permission in chat=${msg.chat.id}; Telegram rejected deletion. Check whether the message is too old, already deleted, or sent by an admin/owner.`);
+      }
+    } catch (diagnosticError) {
+      console.error('[Telegram moderation] Could not diagnose bot permissions:', diagnosticError.message);
+    }
   }
 }
 async function pollLoop() {
@@ -431,6 +456,7 @@ async function stop() {
   unansweredTimers.clear();
   greetingTimers.clear();
   warningTimers.clear();
+  permissionWarningAt.clear();
   if (pollingPromise) await Promise.race([
     pollingPromise,
     new Promise(resolve => setTimeout(resolve, 3000))
