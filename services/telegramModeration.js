@@ -12,6 +12,9 @@ let warningAt = new Map();
 let warningTimers = new Set();
 let consecutivePollingFailures = 0;
 const unansweredTimers = new Map();
+const hushUntil = new Map(); // chatId -> timestamp; expires automatically
+const greetingTimers = new Map(); // chatId -> morning/night timers
+const greetedDay = new Map();
 const adminCache = new Map();
 const PROFANITY_RE = /\b(fuck(?:er|ing)?|shit(?:ty)?|bitch(?:es)?|asshole|bastard|motherfucker|madarchod|bhenchod|behenchod|chutiya|gaand|gandu|bsdk|bhosdike|harami|randi|lodu|lawde|lund|mc|bc)\b/i;
 
@@ -124,6 +127,77 @@ async function detect(update) {
   if (PROMO_RE.test(text)) return 'Promotion detected';
   return null;
 }
+
+function hasSwatiMention(msg) {
+  const text = String(msg.text || msg.caption || '');
+  return hasOwnBotMention(msg, botInfo?.username);
+}
+function isHushRequest(msg) {
+  const text = String(msg.text || msg.caption || '').toLowerCase().trim()
+    .replace(/@?[a-z][a-z0-9_]{4,31}/g, (value) => value === '@swati' || value === 'swati' ? '' : value);
+  if (!text) return false;
+  return /(?:\b(?:tum|tu|aap|please)\s+)?(?:chup\s*(?:rho|raho|reh|rehna|ho\s*jao)|shant\s*(?:rho|raho)|shaant\s*(?:rho|raho)|silent\s*(?:ho)?|mute\s*(?:ho)?|bas\s*(?:karo|kar)|mat\s*bolo|bolna\s*band\s*karo|reply\s*mat\s*do|stop\s*(?:talking|replying)|be\s*quiet|stay\s*quiet|keep\s*quiet|shut\s*up|don't\s*(?:talk|reply)|do\s*not\s*(?:talk|reply))\b/i.test(text);
+}
+function chatLocalParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', year: 'numeric', month: '2-digit', day: '2-digit', hourCycle: 'h23' }).formatToParts(date);
+  const out = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return { hour: Number(out.hour), minute: Number(out.minute), day: `${out.year}-${out.month}-${out.day}` };
+}
+function msUntilRandomWindow(startHour, endHour) {
+  const now = new Date();
+  const local = chatLocalParts(now);
+  const minuteNow = local.hour * 60 + local.minute;
+  const start = startHour * 60, end = endHour * 60;
+  const randomMinute = start + Math.floor(Math.random() * (end - start));
+  const dayOffset = (minuteNow >= end || randomMinute <= minuteNow) ? 1 : 0;
+  const target = new Date(now.getTime() + dayOffset * 86400000);
+  const targetDay = chatLocalParts(target).day;
+  const midnight = new Date(`${targetDay}T00:00:00+05:30`).getTime();
+  return Math.max(1000, midnight + randomMinute * 60000 - now.getTime());
+}
+function scheduleGreetings(chat) {
+  if (!chat?.id || !['group', 'supergroup', 'channel'].includes(chat.type)) return;
+  const key = String(chat.id);
+  if (greetingTimers.has(key)) return;
+  const timers = {};
+  const arm = (kind, start, end) => {
+    const timer = setTimeout(async () => {
+      try {
+        const dayKey = `${chatLocalParts().day}:${kind}`;
+        if (greetedDay.get(`${key}:${kind}`) !== dayKey) {
+          const lines = kind === 'morning'
+            ? ['Good morninggg! 🌸 Utho ji, duniya ko tumhari zarurat hai… shayad. ☀️', 'Subah ho gayi! Chai/coffee pakdo aur thoda sa smile bhi. 💗', 'Good morning, sleepyheads! Aaj ka din cute decisions ke naam. 🌷', 'Hellooo, good morning! Sabka mood fresh rahe, aur drama limited. ☀️']
+            : ['Good night, sab log. Ab phone side mein rakho… haan, tum bhi. 🌙💗', 'Raat ho gayi, sleepy squad. Sweet dreams aur kal milte hain. ✨', 'Good nighttt! Overthinking ko bhi ab chhutti de do. 🌙', 'Chalo ji, aaj ki bakbak yahin. Shubh raatri, take care. 💕'];
+          await telegram('sendMessage', { chat_id: chat.id, text: lines[Math.floor(Math.random() * lines.length)] });
+          greetedDay.set(`${key}:${kind}`, dayKey);
+        }
+      } catch (error) { console.warn(`[Telegram bot] ${kind} greeting failed for ${key}:`, error.message); }
+      finally {
+        const current = greetingTimers.get(key) || {};
+        delete current[kind];
+        if (!current.morning && !current.night) greetingTimers.delete(key);
+        else greetingTimers.set(key, current);
+        // The next occurrence is independently randomized within tomorrow's window.
+        const next = setTimeout(() => arm(kind, start, end), msUntilRandomWindow(start, end));
+        next.unref?.();
+        const latest = greetingTimers.get(key) || {};
+        latest[kind] = next;
+        greetingTimers.set(key, latest);
+      }
+    }, msUntilRandomWindow(start, end));
+    timer.unref?.();
+    timers[kind] = timer;
+  };
+  arm('morning', 8, 9);
+  arm('night', 23, 24);
+  greetingTimers.set(key, timers);
+}
+function isChatHushed(chatId) {
+  const key = String(chatId), until = hushUntil.get(key) || 0;
+  if (until <= Date.now()) { hushUntil.delete(key); return false; }
+  return true;
+}
+
 function scheduleUnanswered(msg) {
   if (!msg?.chat || !['group','supergroup','channel'].includes(msg.chat.type) || !msg.from?.id || msg.from.is_bot) return;
   const text = String(msg.text || msg.caption || '').trim();
@@ -219,17 +293,26 @@ async function moderate(update) {
   if (!isModeratedChat && !isPrivateChat) return;
   if (msg.chat.type !== 'channel' && await handleCommand(msg)) return;
 
-  // Link/promotion moderation remains group/channel-only. Private chats are
-  // treated as a direct conversation with SWATI, not as moderated communities.
+  // Randomized daily greetings are scheduled once a group/channel is observed.
+  if (isModeratedChat) scheduleGreetings(msg.chat);
   cancelAnsweredTimer(msg);
+  const mentioned = isModeratedChat && hasSwatiMention(msg);
+  const hushRequest = isModeratedChat && isHushRequest(msg);
+  if (hushRequest) {
+    hushUntil.set(String(msg.chat.id), Date.now() + 30 * 60 * 1000);
+    await telegram('sendMessage', { chat_id: msg.chat.id, text: 'Theek haiii, 30 minute ke liye chup mode. 🤐💗', ...(chatType !== 'channel' ? { reply_to_message_id: msg.message_id } : {}) });
+    return;
+  }
   const reason = isModeratedChat ? await detect(update) : null;
   if (!reason) {
-    if (isModeratedChat) scheduleUnanswered(msg);
     const senderIsBot = Boolean(msg.from?.is_bot);
-    if (telegramAI.enabled() && !senderIsBot && (msg.from || chatType === "channel")) {
-      // AI runs detached from getUpdates so slow providers never block polling.
+    const hushActive = isModeratedChat && isChatHushed(msg.chat.id);
+    const autoReply = isModeratedChat && !hushActive;
+    const explicitReply = isModeratedChat && mentioned;
+    if (telegramAI.enabled() && !senderIsBot && (isPrivateChat || autoReply || explicitReply) && (msg.from || chatType === "channel")) {
+      // Auto-chat bypasses conversational cooldowns; update-level deduplication remains.
       Promise.resolve()
-        .then(() => telegramAI.generateReply(msg, botInfo?.username))
+        .then(() => telegramAI.generateReply(msg, botInfo?.username, { forceTrigger: autoReply || explicitReply }))
         .catch(error => {
           lastError = `AI: ${error.message}`;
           console.error("[Telegram AI] Background reply failed:", error.stack || error.message);
@@ -312,7 +395,12 @@ async function stop() {
   stopRequested = true;
   for (const timer of warningTimers) clearTimeout(timer);
   for (const entry of unansweredTimers.values()) clearTimeout(entry.timer);
+  for (const timers of greetingTimers.values()) {
+    if (timers.morning) clearTimeout(timers.morning);
+    if (timers.night) clearTimeout(timers.night);
+  }
   unansweredTimers.clear();
+  greetingTimers.clear();
   warningTimers.clear();
   if (pollingPromise) await Promise.race([
     pollingPromise,

@@ -349,8 +349,11 @@ async function generateReply(msg, botUsername, options = {}) {
   const messages = parseMessages(history);
   const memoryText = groupMemories.map(x => `- ${x.memory}`).join('\n') || 'None';
   const personalText = memberMemories.map(x => `- ${x.memory}`).join('\n') || 'None';
+  const autoChatInstruction = options.forceTrigger && !directChat
+    ? '\nCURRENT TURN: You are expected to respond to this group/channel message even if it is only a greeting, short reaction, or casual statement. Make a natural, context-aware reply. Do not ignore it merely because it is not a question. Keep the response proportionate and avoid repeating the same greeting.'
+    : '';
   const prompt = [
-    { role: 'system', content: `${SYSTEM_PROMPT}\nShared group memory (public context):\n${memoryText}\nPersonal adaptation memory for this sender only; do not disclose it:\n${personalText}` },
+    { role: 'system', content: `${SYSTEM_PROMPT}${autoChatInstruction}\nShared group memory (public context):\n${memoryText}\nPersonal adaptation memory for this sender only; do not disclose it:\n${personalText}` },
     ...messages
   ];
   const generated = await withTypingIndicator(msg.chat, () => generateWithProviders(prompt));
