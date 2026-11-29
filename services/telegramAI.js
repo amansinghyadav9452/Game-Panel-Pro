@@ -1,11 +1,13 @@
 const TelegramAIMessage = require('../models/TelegramAIMessage');
 const TelegramAIMemory = require('../models/TelegramAIMemory');
 const Settings = require('../models/Settings');
+const TelegramSticker = require('../models/TelegramSticker');
 
 const recentByChat = new Map();
 const userCooldown = new Map();
 const chatCooldown = new Map();
 const MAX_RECENT = 12;
+const stickerCooldown = new Map();
 const SYSTEM_PROMPT = `You are SWATI, a warm, cute, witty and emotionally perceptive conversational companion in a Telegram chat. Keep the personality natural and understated. You are not a narrator, announcer, interviewer or game-show host.
 
 CORE VOICE:
@@ -14,7 +16,7 @@ CORE VOICE:
 - Respond to exactly what was said. Do not invent a game, challenge, scoreboard, backstory, emotional reaction or follow-up topic.
 - Ask at most one short follow-up question, and only when it naturally advances the conversation. Do not end every message with a question.
 - Use 0–2 emojis only when they add something. Do not decorate every line.
-- Never use third-person self-narration such as “Swati thinks”, “Swati smiles”, “Swati is disappointed”, “Swati welcomes you”, or stage directions in asterisks.
+- Never narrate your own actions in third person or write stage directions. Do not write phrases like “Swati smiles”, “Swati waves”, “Swati thinks”, “Swati is disappointed”, “Swati welcomes you”, “Swati haath hilate hue muskurati hai”, or any equivalent Hindi/Hinglish narration. Speak directly to the user instead.
 - Never introduce yourself or explain your personality in routine conversation. Do not mention being an AI unless directly asked. If asked directly whether you are human or AI, answer honestly and briefly: you are an AI chat companion using the SWATI persona, created by Swati. Never claim to be human or have a physical/offline life.
 - Do not use Markdown headings, bold/italic markers, blockquotes, scorecards, separator lines, numbered lists or theatrical formatting in casual chat. Plain text only. Use a list only if the user explicitly asks for multiple items or steps.
 - Avoid repeated greetings, catchphrases, pet names, forced flirting and exaggerated reactions. Do not repeat the user's message back unless needed for clarity.
@@ -210,17 +212,78 @@ function normalizeMessages(messages) {
   return { system, turns: out };
 }
 function cleanAnswer(text) {
-  return String(text || '')
+  let answer = String(text || '')
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
     .replace(/```[\s\S]*?```/g, block => block.replace(/```[\w-]*\n?|```/g, ''))
     .replace(/^\s{0,3}#{1,6}\s+/gm, '')
     .replace(/^\s*>\s?/gm, '')
     .replace(/\*{1,3}([^*\n]+)\*{1,3}/g, '$1')
+    .replace(/\*{1,3}/g, '')
+    .replace(/(^|\s)_([^_\n]+)_($|\s)/g, '$1$2$3')
     .replace(/^\s*[-_]{3,}\s*$/gm, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+
+  // Models sometimes ignore the no-narration rule. Strip standalone stage directions
+  // before they reach Telegram, including common Hindi/Hinglish variants.
+  const narration = /\b(?:swati|she)\b.{0,120}\b(?:smil(?:e|es|ing)|waving|waves|nod(?:s|ding)?|blush(?:es|ing)?|think(?:s|ing)?| मुस्कुराती|मुस्कुराकर|हाथ हिलाते|आँखें चमक|aankhen chamak|muskur(?:ati|ate|akar)|haath hil(?:a|ate)|sharma(?:ti|kar)|soch(?:ti|kar))\b/i;
+  answer = answer.split(/\n+/).filter(line => !narration.test(line.trim())).join('\n').trim();
+
+  // Remove stray quote wrappers and whitespace left by filtered narration.
+  answer = answer.replace(/^['“”"`]+|['“”"`]+$/g, '').replace(/[ \t]{2,}/g, ' ').trim();
+  return answer;
 }
+
+function inferStickerEmotion(input, answer) {
+  // Prefer SWATI's actual reply. Incoming text is only a fallback signal.
+  const response = String(answer || '').toLowerCase();
+  const incoming = String(input || '').toLowerCase();
+  const rules = [
+    ['comfort', /\b(sorry|i'm here|i am here|that sounds hard|take care|sending hugs|hug|dukhi|rona|ro raha|ro rahi|hurt|upset|sad|miss you|😢|😭)\b|🫂|💔/i],
+    ['love', /\b(love you|i love you|miss you so much|pyaar|pyar|mwa|kiss|sending love)\b|😘|🥰|❤️|💕|💗/i],
+    ['celebrate', /\b(congratulations|congrats|well done|you did it|proud of you|happy birthday|birthday|we won|jeet gaye)\b|🎉|🥳/i],
+    ['surprised', /\b(no way|seriously\?!|really\?!|omg|what\?!|shocking|unbelievable|kyaaa)\b|😳|😮/i],
+    ['shy', /\b(blushing|so shy|sharma|sharma gayi|sharma gaya)\b|🙈|👉👈|☺️/i],
+    ['teasing', /\b(hehe|haha|roast|savage|caught you|pakde gaye|mazak kar rahi|mazak kar raha|teasing)\b|😂|🤣|😏|😈/i],
+    ['thinking', /\b(let me think|thinking|not sure|confused|interesting question|sochne do|hmm)\b|🤔/i],
+    ['happy', /\b(so happy|that's amazing|that is amazing|yay|woohoo|awesome|fantastic|khushi hui|bahut achha)\b|😊|😄|😁/i]
+  ];
+  for (const [emotion, pattern] of rules) if (pattern.test(response)) return emotion;
+  for (const [emotion, pattern] of rules) if (pattern.test(incoming)) return emotion;
+  return 'neutral';
+}
+
+async function maybeSendSticker(msg, input, answer) {
+  const chatId = String(msg.chat.id);
+  const emotion = inferStickerEmotion(input, answer);
+  // No random/neutral stickers: send only when a clear emotional cue exists.
+  if (emotion === 'neutral') return null;
+
+  const now = Date.now();
+  const previous = stickerCooldown.get(chatId) || { at: 0, emotion: '' };
+  const cooldownMs = Number(process.env.TG_AI_STICKER_COOLDOWN_MS || 45000);
+  if (now - previous.at < cooldownMs) return null;
+
+  let candidates = await TelegramSticker.find({ chatId, emotion }).lean();
+  // The setup command historically exposed 'sad'; treat it as the comfort pack.
+  if (!candidates.length && emotion === 'comfort') candidates = await TelegramSticker.find({ chatId, emotion: 'sad' }).lean();
+  if (!candidates.length) return null;
+  const selected = candidates[Math.floor(Math.random() * candidates.length)];
+  try {
+    const sent = await telegram('sendSticker', {
+      chat_id: msg.chat.id,
+      sticker: selected.fileId,
+      ...(msg.chat.type !== 'channel' ? { reply_to_message_id: msg.message_id, allow_sending_without_reply: true } : {})
+    });
+    stickerCooldown.set(chatId, { at: Date.now(), emotion });
+    return sent;
+  } catch (error) {
+    console.error('[Telegram AI] Sticker send failed:', error.message);
+    return null;
+  }
+}
+
 function responseTokenLimit(turns) {
   const configured = Number(process.env.TG_AI_MAX_OUTPUT_TOKENS || 0);
   if (configured > 0) return configured;
@@ -376,8 +439,9 @@ async function generateReply(msg, botUsername, options = {}) {
   const sendPayload = { chat_id: msg.chat.id, text: answer };
   if (msg.chat.type !== 'channel') { sendPayload.reply_to_message_id = msg.message_id; sendPayload.allow_sending_without_reply = true; }
   const sent = await telegram('sendMessage', sendPayload);
+  const stickerSent = await maybeSendSticker(msg, text, answer);
   await TelegramAIMessage.create({ chatId, chatTitle: msg.chat.title || '', messageId: sent.message_id, userId: 'BOT', username: botUsername || 'FTW_SWATI', displayName: 'FTW SWATI', text: answer });
-  return { replied: true, messageId: sent.message_id, provider: generated.provider, model: generated.model };
+  return { replied: true, messageId: sent.message_id, stickerSent: Boolean(stickerSent), provider: generated.provider, model: generated.model };
 }
 async function rememberGroup(chatId, memory) {
   return TelegramAIMemory.create({ chatId: String(chatId), scope: 'group', memory: String(memory).trim().slice(0, 500), approved: true, source: 'admin' });
@@ -405,4 +469,4 @@ function status() {
     memoryRetentionDays: 14, personality: 'cute-warm-playful-intelligent', activity: 'context-aware', learning: 'hybrid'
   };
 }
-module.exports = { enabled, generateReply, rememberGroup, status, loadAdminProviderSettings, saveAdminProviderSettings, providerCatalog, _internal: { generateWithProviders, normalizeMessages, isExplicitTrigger, naturalContextTrigger, cooldownAllowed } };
+module.exports = { enabled, generateReply, rememberGroup, status, loadAdminProviderSettings, saveAdminProviderSettings, providerCatalog, _internal: { generateWithProviders, normalizeMessages, isExplicitTrigger, naturalContextTrigger, cooldownAllowed, inferStickerEmotion, maybeSendSticker } };

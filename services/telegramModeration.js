@@ -1,4 +1,5 @@
 const TelegramModerationLog = require("../models/TelegramModerationLog");
+const TelegramSticker = require("../models/TelegramSticker");
 const telegramAI = require("./telegramAI");
 
 let running = false;
@@ -255,6 +256,33 @@ async function handleCommand(msg) {
     await telegram('sendMessage', { chat_id: chatId, text: `Chat ID: ${chatId}\nYour ID: ${msg.from?.id || 'unavailable'}`, reply_to_message_id: msg.message_id }); return true;
   }
   if (command === 'swati') return false;
+  const stickerEmotions = ['happy','love','sad','thinking','teasing','shy','celebrate','surprised','comfort','neutral'];
+  if (command === 'swatistickers') {
+    const counts = await TelegramSticker.aggregate([{ $match: { chatId: String(chatId) } }, { $group: { _id: '$emotion', count: { $sum: 1 } } }]);
+    const summary = counts.length ? counts.map(x => `${x._id}: ${x.count}`).join('\n') : 'Abhi koi sticker save nahi hai.';
+    await telegram('sendMessage', { chat_id: chatId, text: `SWATI sticker library\n${summary}\n\nAdd: kisi sticker par reply karke /swatisticker happy likho.`, reply_to_message_id: msg.message_id });
+    return true;
+  }
+  if (command === 'swatisticker') {
+    if (msg.chat.type !== 'private' && !(await isAdminMessage(msg))) {
+      await telegram('sendMessage', { chat_id: chatId, text: 'Sticker library sirf group admins edit kar sakte hain.', reply_to_message_id: msg.message_id });
+      return true;
+    }
+    const requestedEmotion = String(args[0] || '').toLowerCase();
+    const emotion = requestedEmotion === 'sad' ? 'comfort' : requestedEmotion;
+    const targetSticker = msg.reply_to_message?.sticker;
+    if (!stickerEmotions.includes(emotion) || !targetSticker?.file_id) {
+      await telegram('sendMessage', { chat_id: chatId, text: `Kisi sticker par reply karke command bhejo:\n/swatisticker happy\n\nCategories: ${stickerEmotions.join(', ')}`, reply_to_message_id: msg.message_id });
+      return true;
+    }
+    await TelegramSticker.updateOne(
+      { chatId: String(chatId), emotion, fileId: targetSticker.file_id },
+      { $set: { emoji: targetSticker.emoji || '', addedBy: String(msg.from?.id || '') } },
+      { upsert: true }
+    );
+    await telegram('sendMessage', { chat_id: chatId, text: `Saved! Ab SWATI ${emotion} moments mein ye sticker use kar sakti hai. 💗`, reply_to_message_id: msg.message_id });
+    return true;
+  }
   if (!['warn','mute','unmute','ban','unban'].includes(command)) return false;
   if (!(await isAdminMessage(msg))) {
     await telegram('sendMessage', { chat_id: chatId, text: 'Ye command sirf group admins use kar sakte hain.', reply_to_message_id: msg.message_id }); return true;
