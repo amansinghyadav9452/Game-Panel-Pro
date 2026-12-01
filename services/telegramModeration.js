@@ -1,5 +1,6 @@
 const TelegramModerationLog = require("../models/TelegramModerationLog");
 const TelegramSticker = require("../models/TelegramSticker");
+const TelegramGreetingRecipient = require("../models/TelegramGreetingRecipient");
 const telegramAI = require("./telegramAI");
 
 let running = false;
@@ -15,8 +16,8 @@ let warningTimers = new Set();
 let consecutivePollingFailures = 0;
 const unansweredTimers = new Map();
 const hushUntil = new Map(); // chatId -> timestamp; expires automatically
-const greetingTimers = new Map(); // chatId -> morning/night timers
-const greetedDay = new Map();
+let greetingScheduler = null;
+let greetingTickRunning = false;
 const adminCache = new Map();
 const permissionWarningAt = new Map();
 const PROFANITY_RE = /\b(fuck(?:er|ing)?|shit(?:ty)?|bitch(?:es)?|asshole|bastard|motherfucker|madarchod|bhenchod|behenchod|chutiya|gaand|gandu|bsdk|bhosdike|harami|randi|lodu|lawde|lund|mc|bc)\b/i;
@@ -151,54 +152,130 @@ function chatLocalParts(date = new Date()) {
   const out = Object.fromEntries(parts.map(part => [part.type, part.value]));
   return { hour: Number(out.hour), minute: Number(out.minute), day: `${out.year}-${out.month}-${out.day}` };
 }
-function msUntilRandomWindow(startHour, endHour) {
-  const now = new Date();
-  const local = chatLocalParts(now);
-  const minuteNow = local.hour * 60 + local.minute;
-  const start = startHour * 60, end = endHour * 60;
-  const randomMinute = start + Math.floor(Math.random() * (end - start));
-  const dayOffset = (minuteNow >= end || randomMinute <= minuteNow) ? 1 : 0;
-  const target = new Date(now.getTime() + dayOffset * 86400000);
-  const targetDay = chatLocalParts(target).day;
-  const midnight = new Date(`${targetDay}T00:00:00+05:30`).getTime();
-  return Math.max(1000, midnight + randomMinute * 60000 - now.getTime());
+function randomMinute(start, end) { return start + Math.floor(Math.random() * (end - start + 1)); }
+function istDateAt(day, minuteOfDay) {
+  const [year, month, date] = day.split('-').map(Number);
+  return new Date(Date.UTC(year, month - 1, date, 0, minuteOfDay) - 330 * 60000);
 }
-function scheduleGreetings(chat) {
-  if (!chat?.id || !['group', 'supergroup', 'channel'].includes(chat.type)) return;
-  const key = String(chat.id);
-  if (greetingTimers.has(key)) return;
-  const timers = {};
-  const arm = (kind, start, end) => {
-    const timer = setTimeout(async () => {
-      try {
-        const dayKey = `${chatLocalParts().day}:${kind}`;
-        if (greetedDay.get(`${key}:${kind}`) !== dayKey) {
-          const lines = kind === 'morning'
-            ? ['Good morninggg! 🌸 Utho ji, duniya ko tumhari zarurat hai… shayad. ☀️', 'Subah ho gayi! Chai/coffee pakdo aur thoda sa smile bhi. 💗', 'Good morning, sleepyheads! Aaj ka din cute decisions ke naam. 🌷', 'Hellooo, good morning! Sabka mood fresh rahe, aur drama limited. ☀️']
-            : ['Good night, sab log. Ab phone side mein rakho… haan, tum bhi. 🌙💗', 'Raat ho gayi, sleepy squad. Sweet dreams aur kal milte hain. ✨', 'Good nighttt! Overthinking ko bhi ab chhutti de do. 🌙', 'Chalo ji, aaj ki bakbak yahin. Shubh raatri, take care. 💕'];
-          await telegram('sendMessage', { chat_id: chat.id, text: lines[Math.floor(Math.random() * lines.length)] });
-          greetedDay.set(`${key}:${kind}`, dayKey);
+function shiftIstDay(day, offset) {
+  const [year, month, date] = day.split('-').map(Number);
+  const next = new Date(Date.UTC(year, month - 1, date + offset));
+  return `${next.getUTCFullYear()}-${String(next.getUTCMonth() + 1).padStart(2, '0')}-${String(next.getUTCDate()).padStart(2, '0')}`;
+}
+function pickFreshGreeting(kind, recent = []) {
+  const morning = [
+    'Good morninggg! ☀️ Aaj ka din tumhare favour mein ho.',
+    'Uth gaye ya alarm se abhi bhi negotiations chal rahi hain? 🌼 Good morning!',
+    'Subah ki hello! Chai ho ya coffee, din achha guzarna chahiye. ☕',
+    'Nayi subah, naya scene. Aaj kuch achha zaroor hoga. ✨',
+    'Good morning! Thodi si sunshine aur dher saari positive energy. 🌻',
+    'Rise and shine! Aaj apna best version lekar aana. 💛',
+    'Morninggg! Neend poori hui ya abhi bhi loading chal rahi hai? 😴',
+    'Ek fresh morning tumhare naam. Have a lovely day! 🌷',
+    'Suraj hazir hai, ab tumhari attendance baaki hai. Good morning! ☀️',
+    'Aaj ki subah tumhare liye extra peaceful ho. Good morning. 🕊️',
+    'Hello sleepyhead, duniya online ho chuki hai. 🌞',
+    'Good morning ji! Aaj tension kam, smile zyada.',
+    'Naya din unlock ho gaya. Make it count! 🔓',
+    'Subah ka pehla salaam! Khush raho, hydrated raho. 💧',
+    'Aaj ka mission: khud par thoda aur bharosa. Good morning! 🌱',
+    'Morning! Aaj ka din bina unnecessary drama ke guzre. 🤞',
+    'Chalo, ek aur din ko achhe se handle karte hain. Good morning! 💫',
+    'Good morning! Tumhari playlist mein aaj sirf good vibes hon. 🎧',
+    'Nayi roshni, nayi possibilities. Have a beautiful morning. 🌅',
+    'Pehle smile, phir baaki duniya. Good morning! 😊'
+  ];
+  const night = [
+    'Good nighttt! Aaj ke liye itna hi, ab rest mode. 🌙',
+    'Raat ka reminder: kal ki fikr kal karna. Sweet dreams. ✨',
+    'Phone ko bhi thoda aaram do. Good night, take care. 💗',
+    'Aaj ka chapter close. Kal nayi story likhenge. Good night! 📖',
+    'Sleep well! Saare pending thoughts ko kal tak pause kar do. 🌌',
+    'Good night ji, sapne premium quality ke aayen. 😴',
+    'Bas ab duniya ko mute karo aur neend ko unmute. 🌙',
+    'Raat peaceful ho aur subah fresh. Sweet dreams! 🕊️',
+    'Aaj jitna hua, kaafi hai. Ab araam karo. Good night. 💫',
+    'Signing off for today. Khayal rakhna, good night! 🌃',
+    'Overthinking ki night shift cancel. Ab so jao. 😌',
+    'Kal ek aur chance milega. Filhaal, sweet dreams. 🌠',
+    'Good night! Blanket sambhalo aur notifications bhool jao. 🛌',
+    'Aankhon ko rest, dimaag ko break. Shubh raatri. 🌙',
+    'Aaj ki hustle khatam. Ab recharge ka time. 🔋',
+    'Stars duty par aa gaye, tum bhi rest kar lo. ✨',
+    'Raat lambi nahi, bas araam zaroori hai. Good night! 💜',
+    'Kal milte hain fresh mood ke saath. Sleep tight! 🌙',
+    'Aaj ka stress yahin chhod do. Sweet dreams. 🌷',
+    'Good night! Khud ka khayal rakhna, always. 🤍'
+  ];
+  const pool = kind === 'morning' ? morning : night;
+  const recentSet = new Set(recent || []);
+  let choices = pool.filter(line => !recentSet.has(line));
+  if (!choices.length) choices = pool.filter(line => line !== recent?.[0]);
+  return choices[Math.floor(Math.random() * choices.length)];
+}
+async function rememberGreetingChat(chat) {
+  if (!chat?.id || !['private', 'group', 'supergroup'].includes(chat.type)) return;
+  try {
+    await TelegramGreetingRecipient.findOneAndUpdate(
+      { chatId: String(chat.id) },
+      { $set: { chatType: chat.type, chatTitle: chat.title || chat.first_name || '', active: true, lastSeenAt: new Date() } },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+  } catch (error) {
+    console.warn(`[Telegram bot] Could not register greeting recipient ${chat.id}:`, error.message);
+  }
+}
+async function runGreetingScheduler() {
+  if (greetingTickRunning || !running || stopRequested) return;
+  greetingTickRunning = true;
+  try {
+    const now = new Date();
+    const local = chatLocalParts(now);
+    const recipients = await TelegramGreetingRecipient.find({ active: true }).limit(5000).lean();
+    for (const recipient of recipients) {
+      const key = String(recipient.chatId);
+      for (const kind of ['morning', 'night']) {
+        const sentDate = kind === 'morning' ? recipient.morningSentDate : recipient.nightSentDate;
+        const nextAt = kind === 'morning' ? recipient.nextMorningAt : recipient.nextNightAt;
+        if (sentDate === local.day) continue;
+        let scheduledAt = nextAt;
+        const minuteNow = local.hour * 60 + local.minute;
+        const windowStart = kind === 'morning' ? 8 * 60 : 22 * 60 + 30;
+        const windowEnd = kind === 'morning' ? 8 * 60 + 59 : 23 * 60 + 59;
+        if (!scheduledAt || chatLocalParts(new Date(scheduledAt)).day !== local.day || minuteNow > windowEnd) {
+          const targetDay = minuteNow > windowEnd ? shiftIstDay(local.day, 1) : local.day;
+          const minute = randomMinute(windowStart, windowEnd);
+          scheduledAt = istDateAt(targetDay, minute);
+          await TelegramGreetingRecipient.updateOne({ chatId: key }, { $set: { [kind === 'morning' ? 'nextMorningAt' : 'nextNightAt']: scheduledAt } });
         }
-      } catch (error) { console.warn(`[Telegram bot] ${kind} greeting failed for ${key}:`, error.message); }
-      finally {
-        const current = greetingTimers.get(key) || {};
-        delete current[kind];
-        if (!current.morning && !current.night) greetingTimers.delete(key);
-        else greetingTimers.set(key, current);
-        // The next occurrence is independently randomized within tomorrow's window.
-        const next = setTimeout(() => arm(kind, start, end), msUntilRandomWindow(start, end));
-        next.unref?.();
-        const latest = greetingTimers.get(key) || {};
-        latest[kind] = next;
-        greetingTimers.set(key, latest);
+        if (now < new Date(scheduledAt)) continue;
+        const recentField = kind === 'morning' ? 'recentMorningTexts' : 'recentNightTexts';
+        const text = pickFreshGreeting(kind, recipient[recentField] || []);
+        try {
+          await telegram('sendMessage', { chat_id: recipient.chatId, text });
+          const update = { $set: { [kind === 'morning' ? 'morningSentDate' : 'nightSentDate']: local.day }, $push: { [recentField]: { $each: [text], $slice: -20 } } };
+          await TelegramGreetingRecipient.updateOne({ chatId: key }, update);
+          console.log(`[Telegram bot] Sent automatic ${kind} greeting to chat=${key} at ${local.hour}:${String(local.minute).padStart(2, '0')} IST.`);
+        } catch (error) {
+          if (error.telegramCode === 403 || /chat not found|bot was blocked|user is deactivated/i.test(error.message)) {
+            await TelegramGreetingRecipient.updateOne({ chatId: key }, { $set: { active: false } });
+          }
+          console.warn(`[Telegram bot] ${kind} greeting failed for ${key}:`, error.message);
+        }
       }
-    }, msUntilRandomWindow(start, end));
-    timer.unref?.();
-    timers[kind] = timer;
-  };
-  arm('morning', 8, 9);
-  arm('night', 23, 24);
-  greetingTimers.set(key, timers);
+    }
+  } catch (error) {
+    console.error('[Telegram bot] Greeting scheduler error:', error.message);
+  } finally {
+    greetingTickRunning = false;
+  }
+}
+function startGreetingScheduler() {
+  if (greetingScheduler) return;
+  runGreetingScheduler().catch(() => {});
+  greetingScheduler = setInterval(() => runGreetingScheduler().catch(() => {}), 30000);
+  greetingScheduler.unref?.();
+  console.log('[Telegram bot] Daily greeting scheduler enabled (IST: 08:00–08:59 and 22:30–23:59).');
 }
 function isChatHushed(chatId) {
   const key = String(chatId), until = hushUntil.get(key) || 0;
@@ -265,29 +342,73 @@ async function handleCommand(msg) {
   if (command === 'swati') return false;
   const stickerEmotions = ['happy','love','sad','thinking','teasing','shy','celebrate','surprised','comfort','neutral'];
   if (command === 'swatistickers') {
-    const counts = await TelegramSticker.aggregate([{ $match: { chatId: String(chatId) } }, { $group: { _id: '$emotion', count: { $sum: 1 } } }]);
-    const summary = counts.length ? counts.map(x => `${x._id}: ${x.count}`).join('\n') : 'Abhi koi sticker save nahi hai.';
-    await telegram('sendMessage', { chat_id: chatId, text: `SWATI sticker library\n${summary}\n\nAdd: kisi sticker par reply karke /swatisticker happy likho.`, reply_to_message_id: msg.message_id });
+    const counts = await TelegramSticker.aggregate([
+      { $group: { _id: { emotion: '$emotion', mediaType: { $ifNull: ['$mediaType', 'sticker'] } }, count: { $sum: 1 } } }
+    ]);
+    const summary = counts.length ? counts.map(x => `${x._id.emotion} (${x._id.mediaType}): ${x.count}`).join('\n') : 'Abhi library empty hai.';
+    await telegram('sendMessage', { chat_id: chatId, text: `SWATI shared reaction library\n${summary}\n\nAdd sticker: reply to a sticker with /swatisticker happy\nAdd GIF: reply to a GIF with /swatigif teasing\nCategories: ${stickerEmotions.join(', ')}`, reply_to_message_id: msg.message_id });
     return true;
   }
-  if (command === 'swatisticker') {
+  if (command === 'swatipack') {
     if (msg.chat.type !== 'private' && !(await isAdminMessage(msg))) {
-      await telegram('sendMessage', { chat_id: chatId, text: 'Sticker library sirf group admins edit kar sakte hain.', reply_to_message_id: msg.message_id });
+      await telegram('sendMessage', { chat_id: chatId, text: 'Shared media library sirf group admins edit kar sakte hain.', reply_to_message_id: msg.message_id });
+      return true;
+    }
+    const packName = String(args[0] || '').trim();
+    const requestedEmotion = String(args[1] || 'neutral').toLowerCase();
+    const emotion = requestedEmotion === 'sad' ? 'comfort' : requestedEmotion;
+    if (!packName || !stickerEmotions.includes(emotion)) {
+      await telegram('sendMessage', { chat_id: chatId, text: `Usage: /swatipack STICKER_SET_NAME [emotion]\nExample: /swatipack CuteCats happy\nCategories: ${stickerEmotions.join(', ')}`, reply_to_message_id: msg.message_id });
+      return true;
+    }
+    try {
+      const pack = await telegram('getStickerSet', { name: packName });
+      const stickers = Array.isArray(pack.stickers) ? pack.stickers : [];
+      if (!stickers.length) {
+        await telegram('sendMessage', { chat_id: chatId, text: 'Is sticker pack mein koi sticker nahi mila.', reply_to_message_id: msg.message_id });
+        return true;
+      }
+      const operations = stickers.filter(item => item.file_id).map(item => ({
+        updateOne: {
+          filter: { chatId: 'global', emotion, mediaType: 'sticker', fileId: item.file_id },
+          update: { $set: { emoji: item.emoji || '', addedBy: String(msg.from?.id || '') } },
+          upsert: true
+        }
+      }));
+      if (operations.length) await TelegramSticker.bulkWrite(operations, { ordered: false });
+      await telegram('sendMessage', { chat_id: chatId, text: `Imported ${operations.length} stickers from “${pack.title || packName}” into SWATI's shared ${emotion} library. 💗`, reply_to_message_id: msg.message_id });
+    } catch (error) {
+      console.error('[Telegram bot] Sticker pack import failed:', error.message);
+      await telegram('sendMessage', { chat_id: chatId, text: `Sticker pack import nahi ho paya: ${String(error.message || 'Telegram API error').slice(0, 180)}`, reply_to_message_id: msg.message_id });
+    }
+    return true;
+  }
+  if (command === 'swatisticker' || command === 'swatigif') {
+    if (msg.chat.type !== 'private' && !(await isAdminMessage(msg))) {
+      await telegram('sendMessage', { chat_id: chatId, text: 'Shared media library sirf group admins edit kar sakte hain.', reply_to_message_id: msg.message_id });
       return true;
     }
     const requestedEmotion = String(args[0] || '').toLowerCase();
     const emotion = requestedEmotion === 'sad' ? 'comfort' : requestedEmotion;
-    const targetSticker = msg.reply_to_message?.sticker;
-    if (!stickerEmotions.includes(emotion) || !targetSticker?.file_id) {
-      await telegram('sendMessage', { chat_id: chatId, text: `Kisi sticker par reply karke command bhejo:\n/swatisticker happy\n\nCategories: ${stickerEmotions.join(', ')}`, reply_to_message_id: msg.message_id });
+    const mediaType = command === 'swatigif' ? 'animation' : 'sticker';
+    const replied = msg.reply_to_message || {};
+    const sticker = mediaType === 'sticker' ? replied.sticker : null;
+    const animation = mediaType === 'animation' ? replied.animation : null;
+    const gifDocument = mediaType === 'animation' && replied.document?.mime_type === 'image/gif' ? replied.document : null;
+    const fileId = sticker?.file_id || animation?.file_id || gifDocument?.file_id;
+    if (!stickerEmotions.includes(emotion) || !fileId) {
+      const usage = mediaType === 'sticker'
+        ? 'Kisi sticker par reply karke /swatisticker happy likho.'
+        : 'Kisi Telegram GIF/animation par reply karke /swatigif teasing likho.';
+      await telegram('sendMessage', { chat_id: chatId, text: `${usage}\n\nCategories: ${stickerEmotions.join(', ')}`, reply_to_message_id: msg.message_id });
       return true;
     }
     await TelegramSticker.updateOne(
-      { chatId: String(chatId), emotion, fileId: targetSticker.file_id },
-      { $set: { emoji: targetSticker.emoji || '', addedBy: String(msg.from?.id || '') } },
+      { chatId: 'global', emotion, mediaType, fileId },
+      { $set: { emoji: sticker?.emoji || '', addedBy: String(msg.from?.id || '') } },
       { upsert: true }
     );
-    await telegram('sendMessage', { chat_id: chatId, text: `Saved! Ab ye sticker SWATI ki shared library mein hai, DM aur groups dono mein use ho sakta hai. 💗`, reply_to_message_id: msg.message_id });
+    await telegram('sendMessage', { chat_id: chatId, text: `Saved to SWATI's shared ${mediaType === 'animation' ? 'GIF' : 'sticker'} library. Ab ye groups aur personal DMs dono mein use ho sakta hai. 💗`, reply_to_message_id: msg.message_id });
     return true;
   }
   if (!['warn','mute','unmute','ban','unban'].includes(command)) return false;
@@ -328,8 +449,8 @@ async function moderate(update) {
   if (!isModeratedChat && !isPrivateChat) return;
   if (msg.chat.type !== 'channel' && await handleCommand(msg)) return;
 
-  // Randomized daily greetings are scheduled once a group/channel is observed.
-  if (isModeratedChat) scheduleGreetings(msg.chat);
+  // Persist chats that have interacted with SWATI so daily greetings survive restarts.
+  await rememberGreetingChat(msg.chat);
   cancelAnsweredTimer(msg);
   const mentioned = isModeratedChat && hasSwatiMention(msg);
   const hushRequest = isModeratedChat && isHushRequest(msg);
@@ -456,6 +577,10 @@ async function start() {
     { command: 'rules', description: 'Show group rules' },
     { command: 'id', description: 'Show chat and user IDs' },
     { command: 'swati', description: 'Talk to SWATI' },
+    { command: 'swatistickers', description: 'View shared sticker and GIF library' },
+    { command: 'swatisticker', description: 'Save a replied sticker (admin)' },
+    { command: 'swatigif', description: 'Save a replied GIF (admin)' },
+    { command: 'swatipack', description: 'Import a Telegram sticker pack (admin)' },
     { command: 'warn', description: 'Warn a replied-to member (admin)' },
     { command: 'mute', description: 'Mute a replied-to member (admin)' },
     { command: 'unmute', description: 'Unmute a replied-to member (admin)' },
@@ -466,6 +591,7 @@ async function start() {
   await telegram("deleteWebhook", { drop_pending_updates: false });
   running = true;
   startedAt = new Date();
+  startGreetingScheduler();
   console.log(`[Telegram bot] Long polling started at ${startedAt.toISOString()}.`);
   pollingPromise = pollLoop().catch(error => {
     lastError = describeError(error);
@@ -491,12 +617,9 @@ async function stop() {
   stopRequested = true;
   for (const timer of warningTimers) clearTimeout(timer);
   for (const entry of unansweredTimers.values()) clearTimeout(entry.timer);
-  for (const timers of greetingTimers.values()) {
-    if (timers.morning) clearTimeout(timers.morning);
-    if (timers.night) clearTimeout(timers.night);
-  }
+  if (greetingScheduler) clearInterval(greetingScheduler);
+  greetingScheduler = null;
   unansweredTimers.clear();
-  greetingTimers.clear();
   warningTimers.clear();
   permissionWarningAt.clear();
   if (pollingPromise) await Promise.race([

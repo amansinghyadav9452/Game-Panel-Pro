@@ -249,10 +249,13 @@ function removeStageNarration(text) {
 
 function isStickerRequest(text) {
   const value = String(text || '').toLowerCase();
-  return /\b(stickers?|stikr|stikar)\b/i.test(value) && /\b(?:bhej\w*|send|share|dikha\w*|show|chahiye|de(?:\s+do)?|do|please|pls|give me)\b/i.test(value);
+  return /\b(stickers?|stikr|stikar|gifs?|animations?)\b/i.test(value) && /\b(?:bhej\w*|send|share|dikha\w*|show|chahiye|de(?:\s+do)?|do|please|pls|give me)\b/i.test(value);
 }
 
-function inferStickerEmotion(input, answer) {
+function inferStickerEmotion(input, answer, modelEmotion = '') {
+  const allowed = new Set(['happy', 'love', 'comfort', 'celebrate', 'surprised', 'shy', 'teasing', 'thinking', 'neutral']);
+  const normalizedModelEmotion = String(modelEmotion || '').toLowerCase().trim();
+  if (allowed.has(normalizedModelEmotion)) return normalizedModelEmotion;
   // Prefer SWATI's actual reply. Incoming text is only a fallback signal.
   const response = String(answer || '').toLowerCase();
   const incoming = String(input || '').toLowerCase();
@@ -274,9 +277,10 @@ function inferStickerEmotion(input, answer) {
 async function maybeSendSticker(msg, input, answer, options = {}) {
   const chatId = String(msg.chat.id);
   const force = Boolean(options.force);
-  const emotion = inferStickerEmotion(input, answer);
-  // A neutral reply does not get a random sticker unless the user explicitly asks.
-  if (emotion === 'neutral' && !force) return null;
+  const emotion = inferStickerEmotion(input, answer, options.emotion);
+  // Keep ordinary factual replies clean. Reactions are for emotionally clear moments.
+  if (emotion === 'neutral' && !force) { console.log(`[Telegram AI] Media decision: text-only (chat=${chatId})`); return null; }
+  console.log(`[Telegram AI] Media decision: ${emotion} (chat=${chatId}, source=${options.emotion ? 'AI-context' : 'fallback-rules'})`);
 
   const now = Date.now();
   const previous = stickerCooldown.get(chatId) || { at: 0, emotion: '' };
@@ -285,36 +289,41 @@ async function maybeSendSticker(msg, input, answer, options = {}) {
     : Number(process.env.TG_AI_STICKER_COOLDOWN_MS || 45000);
   if (now - previous.at < cooldownMs) return force ? { cooldown: true } : null;
 
+  const emotionQuery = emotion === 'comfort' ? ['comfort', 'sad'] : [emotion];
   let candidates = [];
   if (emotion !== 'neutral') {
-    candidates = await TelegramSticker.find({ chatId, emotion }).lean();
-    if (!candidates.length && emotion === 'comfort') candidates = await TelegramSticker.find({ chatId, emotion: 'sad' }).lean();
-    // Sticker file_ids belong to this bot, not to an individual chat. Reuse the
-    // shared pool so stickers trained in a group are also available in private DMs.
-    if (!candidates.length) {
-      candidates = await TelegramSticker.find({ emotion }).lean();
-      if (!candidates.length && emotion === 'comfort') candidates = await TelegramSticker.find({ emotion: 'sad' }).lean();
-    }
+    // Prefer the shared library, then legacy chat-scoped entries created by older builds.
+    candidates = await TelegramSticker.find({
+      emotion: { $in: emotionQuery },
+      $or: [{ chatId: 'global' }, { chatId }, { chatId: { $exists: false } }]
+    }).lean();
   }
-  // Explicit requests may use any sticker already saved by this bot, regardless of chat/category.
+  // Explicit requests may use any item in the shared library, regardless of emotion.
   if (!candidates.length && force) {
-    candidates = await TelegramSticker.find({ chatId }).lean();
+    candidates = await TelegramSticker.find({ chatId: 'global' }).lean();
+    if (!candidates.length) candidates = await TelegramSticker.find({ chatId }).lean();
     if (!candidates.length) candidates = await TelegramSticker.find({}).lean();
   }
-  const unique = [...new Map(candidates.filter(item => item?.fileId).map(item => [item.fileId, item])).values()];
-  if (!unique.length) return null;
 
+  const unique = [...new Map(candidates.filter(item => item?.fileId).map(item => [item.fileId, item])).values()];
+  if (!unique.length) { console.log(`[Telegram AI] No library media for emotion=${emotion} (chat=${chatId}); text-only.`); return null; }
+  console.log(`[Telegram AI] Selected ${unique.length} candidate(s) for ${emotion}.`);
+
+  // Randomize within the matching emotion pool so the same reaction is not selected every time.
   const selected = unique[Math.floor(Math.random() * unique.length)];
+  const mediaType = selected.mediaType === 'animation' ? 'animation' : 'sticker';
   try {
-    const sent = await telegram('sendSticker', {
+    const method = mediaType === 'animation' ? 'sendAnimation' : 'sendSticker';
+    const mediaField = mediaType === 'animation' ? 'animation' : 'sticker';
+    const sent = await telegram(method, {
       chat_id: msg.chat.id,
-      sticker: selected.fileId,
+      [mediaField]: selected.fileId,
       ...(msg.chat.type !== 'channel' ? { reply_to_message_id: msg.message_id, allow_sending_without_reply: true } : {})
     });
     stickerCooldown.set(chatId, { at: Date.now(), emotion: selected.emotion || emotion });
-    return sent;
+    return { ...sent, mediaType, emotion: selected.emotion || emotion };
   } catch (error) {
-    console.error('[Telegram AI] Sticker send failed:', error.message);
+    console.error(`[Telegram AI] ${mediaType} send failed:`, error.message);
     return null;
   }
 }
@@ -540,12 +549,12 @@ async function generateReply(msg, botUsername, options = {}) {
   if (isStickerRequest(text)) {
     const sticker = await maybeSendSticker(msg, text, '', { force: true });
     if (sticker && !sticker.cooldown) {
-      await TelegramAIMessage.create({ chatId, chatTitle: msg.chat.title || '', messageId: sticker.message_id, userId: 'BOT', username: botUsername || 'FTW_SWATI', displayName: 'FTW SWATI', text: '[Sent a sticker]' });
-      return { replied: true, stickerSent: true, messageId: sticker.message_id, requestedSticker: true };
+      await TelegramAIMessage.create({ chatId, chatTitle: msg.chat.title || '', messageId: sticker.message_id, userId: 'BOT', username: botUsername || 'FTW_SWATI', displayName: 'FTW SWATI', text: sticker.mediaType === 'animation' ? '[Sent a GIF]' : '[Sent a sticker]' });
+      return { replied: true, stickerSent: true, mediaType: sticker.mediaType, messageId: sticker.message_id, requestedSticker: true };
     }
     const note = sticker?.cooldown
       ? 'Ek sticker abhi bheja tha 😄 Thoda sa ruk jao.'
-      : 'Mere saved stickers mein abhi bhejne ke liye koi sticker nahi mila.';
+      : 'Meri shared sticker/GIF library mein abhi matching media nahi mila.';
     const sentNote = await telegram('sendMessage', { chat_id: msg.chat.id, text: note, ...(msg.chat.type !== 'channel' ? { reply_to_message_id: msg.message_id, allow_sending_without_reply: true } : {}) });
     await TelegramAIMessage.create({ chatId, chatTitle: msg.chat.title || '', messageId: sentNote.message_id, userId: 'BOT', username: botUsername || 'FTW_SWATI', displayName: 'FTW SWATI', text: note });
     return { replied: true, stickerSent: false, messageId: sentNote.message_id, requestedSticker: true, reason: 'sticker-library-empty' };
@@ -572,18 +581,33 @@ async function generateReply(msg, botUsername, options = {}) {
     ? '\nPRIVATE DM RULES: Answer the exact latest message, especially its question. Do not use filler acknowledgements instead of an answer. Do not repeat the same opener, phrase, emoji, or follow-up question from recent SWATI replies. Do not claim to have had a human day or any offline activity. If asked what you are doing, keep it simple and say you are chatting here. If asked how your day was, be light but honest that you do not have an offline day. No fixed 😌🎀 emoji pair.'
     : '';
   const prompt = [
-    { role: 'system', content: `${SYSTEM_PROMPT}${autoChatInstruction}${privateDmInstruction}\nShared group memory (public context):\n${memoryText}\nPersonal adaptation memory for this sender only; do not disclose it:\n${personalText}` },
+    { role: 'system', content: `${SYSTEM_PROMPT}${autoChatInstruction}${privateDmInstruction}
+MEDIA REACTION DECISION (internal formatting):
+After your normal user-facing reply, append exactly one hidden control token on a new line:
+[[SWATI_MEDIA:emotion]]
+Choose one emotion from: happy, love, comfort, celebrate, surprised, shy, teasing, thinking, neutral.
+Decide from the full conversational context, the user's latest message, tone, and your intended reply. Use neutral when a sticker/GIF would feel forced, distracting, inappropriate, or repetitive. Do not mention this token or your decision in the visible reply. Never force media for factual/technical/helpful answers or serious sensitive conversations.
+Shared group memory (public context):
+${memoryText}
+Personal adaptation memory for this sender only; do not disclose it:
+${personalText}` },
     ...messages
   ];
   const generated = await withTypingIndicator(msg.chat, () => generateWithProviders(prompt));
-  const conciseAnswer = finalizeConversationalReply(generated.answer, text, recentAssistantReplies, directChat);
+  const mediaMatch = String(generated.answer || '').match(/\[\[SWATI_MEDIA:(happy|love|comfort|celebrate|surprised|shy|teasing|thinking|neutral)\]\]/i);
+  const modelEmotion = mediaMatch ? mediaMatch[1].toLowerCase() : '';
+  const rawAnswer = String(generated.answer || '').replace(/\s*\[\[SWATI_MEDIA:(?:happy|love|comfort|celebrate|surprised|shy|teasing|thinking|neutral)\]\]\s*/i, '').trim();
+  const conciseAnswer = finalizeConversationalReply(rawAnswer || generated.answer, text, recentAssistantReplies, directChat);
   const answer = conciseAnswer.length > 3900 ? `${conciseAnswer.slice(0, 3850).replace(/\s+\S*$/, '')}…` : conciseAnswer;
   const sendPayload = { chat_id: msg.chat.id, text: answer };
   if (msg.chat.type !== 'channel') { sendPayload.reply_to_message_id = msg.message_id; sendPayload.allow_sending_without_reply = true; }
   const sent = await telegram('sendMessage', sendPayload);
-  const stickerSent = await maybeSendSticker(msg, text, answer);
+  const stickerSent = await maybeSendSticker(msg, text, answer, { emotion: modelEmotion });
   await TelegramAIMessage.create({ chatId, chatTitle: msg.chat.title || '', messageId: sent.message_id, userId: 'BOT', username: botUsername || 'FTW_SWATI', displayName: 'FTW SWATI', text: answer });
-  return { replied: true, messageId: sent.message_id, stickerSent: Boolean(stickerSent), provider: generated.provider, model: generated.model };
+  if (stickerSent) {
+    await TelegramAIMessage.create({ chatId, chatTitle: msg.chat.title || '', messageId: stickerSent.message_id, userId: 'BOT', username: botUsername || 'FTW_SWATI', displayName: 'FTW SWATI', text: stickerSent.mediaType === 'animation' ? '[Sent a GIF]' : '[Sent a sticker]' });
+  }
+  return { replied: true, messageId: sent.message_id, stickerSent: Boolean(stickerSent), reactionMediaType: stickerSent?.mediaType || null, provider: generated.provider, model: generated.model };
 }
 async function rememberGroup(chatId, memory) {
   return TelegramAIMemory.create({ chatId: String(chatId), scope: 'group', memory: String(memory).trim().slice(0, 500), approved: true, source: 'admin' });
