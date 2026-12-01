@@ -5,6 +5,7 @@ const telegramAI = require("./telegramAI");
 let running = false;
 let stopRequested = false;
 let pollingPromise = null;
+let startPromise = null;
 let botInfo = null;
 let startedAt = null;
 let lastError = "";
@@ -404,10 +405,27 @@ async function pollLoop() {
         allowed_updates: ["message", "edited_message", "channel_post", "edited_channel_post"]
       });
       consecutivePollingFailures = 0;
-      // Advance offsets immediately and process the batch without serially
-      // waiting on slow Telegram moderation calls. AI replies are detached above.
+      // Make update receipt visible in Render logs. This separates an idle poller
+      // from one that receives Telegram updates but fails while handling them.
+      if (updates.length) {
+        console.log(`[Telegram bot] Received ${updates.length} update(s): ${updates.map(u => u.update_id).join(", ")}`);
+      }
+
+      // The previous allSettled() silently discarded handler errors. Log every
+      // failure and expose it through the moderation status endpoint.
+      await Promise.all(updates.map(async update => {
+        try {
+          await moderate(update);
+          console.log(`[Telegram bot] Update ${update.update_id} processed.`);
+        } catch (error) {
+          lastError = `Update ${update.update_id}: ${describeError(error)}`;
+          console.error(`[Telegram bot] Update ${update.update_id} processing failed:`, error.stack || error.message);
+        }
+      }));
+
+      // Acknowledge the batch after handlers finish so an unexpected process
+      // interruption does not discard updates before they are attempted.
       for (const update of updates) offset = Math.max(offset, update.update_id + 1);
-      await Promise.allSettled(updates.map(update => moderate(update)));
     } catch (error) {
       if (stopRequested) break;
       consecutivePollingFailures += 1;
@@ -421,11 +439,17 @@ async function pollLoop() {
   }
 }
 async function start() {
-  if (running) return { running: true };
+  if (running) return { running: true, username: botInfo?.username || "" };
+  // Avoid competing pollers when startup and an admin start request overlap.
+  if (startPromise) return startPromise;
+
+  startPromise = (async () => {
   stopRequested = false;
   lastError = "";
   consecutivePollingFailures = 0;
+  console.log("[Telegram bot] Initializing long polling...");
   botInfo = await telegram("getMe");
+  console.log(`[Telegram bot] Authenticated as @${botInfo.username || "unknown"} (id=${botInfo.id}).`);
   try { await telegram('setMyCommands', { commands: [
     { command: 'start', description: 'Start chatting with SWATI' },
     { command: 'help', description: 'Show available commands' },
@@ -442,8 +466,26 @@ async function start() {
   await telegram("deleteWebhook", { drop_pending_updates: false });
   running = true;
   startedAt = new Date();
-  pollingPromise = pollLoop().finally(() => { running = false; });
+  console.log(`[Telegram bot] Long polling started at ${startedAt.toISOString()}.`);
+  pollingPromise = pollLoop().catch(error => {
+    lastError = describeError(error);
+    console.error("[Telegram bot] Polling loop terminated unexpectedly:", error.stack || error.message);
+  }).finally(() => {
+    running = false;
+    console.error("[Telegram bot] Polling loop stopped.");
+  });
   return { running: true, username: botInfo.username };
+  })();
+
+  try {
+    return await startPromise;
+  } catch (error) {
+    lastError = describeError(error);
+    console.error("[Telegram bot] Startup failed:", error.stack || error.message);
+    throw error;
+  } finally {
+    startPromise = null;
+  }
 }
 async function stop() {
   stopRequested = true;
@@ -469,10 +511,13 @@ async function stop() {
 function status() {
   return {
     configured: Boolean(process.env.TG_BOT_TOKEN),
+    starting: Boolean(startPromise),
     running,
     username: botInfo?.username || "",
     startedAt,
-    lastError
+    lastError,
+    pollingFailures: consecutivePollingFailures,
+    lastUpdateOffset: offset
   };
 }
 module.exports = { start, stop, status };
